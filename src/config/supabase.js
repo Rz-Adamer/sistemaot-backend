@@ -10,5 +10,16 @@ if (!supabaseUrl || !supabaseKey) {
 
 // Creamos la instancia del cliente de Supabase
 const supabase = createClient(supabaseUrl, supabaseKey);
+supabase.createForToken = (token) => createClient(supabaseUrl, supabaseKey, {
+  global: {
+    headers: {
+      Authorization: `Bearer ${token}`
+    }
+  },
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false
+  }
+});
 
 module.exports = supabase;

@@ -1,5 +1,18 @@
 const supabase = require('../config/supabase');
 
+const ESTADO_ALIASES = {
+  'en revision': 'En revision',
+  'en reparacion': 'En reparacion',
+  'listo para entrega': 'Listo para entregar',
+  'listo para entregar': 'Listo para entregar',
+  entregado: 'Entregado'
+};
+
+const normalizarEstado = (estado = '') => {
+  const value = String(estado).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return ESTADO_ALIASES[value] || estado;
+};
+
 const obtenerEstadisticas = async (req, res) => {
   const dueñoId = req.usuarioId;
   
@@ -32,14 +45,15 @@ const obtenerEstadisticas = async (req, res) => {
     let ordenesActivas = 0; // Órdenes pendientes que están físicamente en el taller
     
     let conteoEstados = {
-      'En revisión': 0,
-      'En reparación': 0,
-      'Listo para entrega': 0,
+      'En revision': 0,
+      'En reparacion': 0,
+      'Listo para entregar': 0,
       'Entregado': 0
     };
 
     // 3. Procesar datos en memoria
     ordenes.forEach(orden => {
+      const estado = normalizarEstado(orden.estado);
       const fechaIngreso = new Date(orden.fecha_ingreso);
       const mesIngresoIndex = fechaIngreso.getUTCMonth(); // 0 = Ene, 1 = Feb...
 
@@ -47,7 +61,7 @@ const obtenerEstadisticas = async (req, res) => {
       creadasPorMes[mesIngresoIndex]++;
 
       // Conteo de Órdenes Entregadas por mes (basado en la fecha en que se entregó)
-      if (orden.estado === 'Entregado' && orden.fecha_entrega) {
+      if (estado === 'Entregado' && orden.fecha_entrega) {
         const fechaEntrega = new Date(orden.fecha_entrega);
         // Nos aseguramos que la entrega pertenezca al mismo año que estamos evaluando
         if (fechaEntrega.getFullYear() === anioFiltro) {
@@ -62,17 +76,17 @@ const obtenerEstadisticas = async (req, res) => {
       }
 
       // Calcular Ingresos Totales (Órdenes resueltas o entregadas)
-      if (orden.estado === 'Listo para entrega' || orden.estado === 'Entregado') {
+      if (estado === 'Listo para entregar' || estado === 'Entregado') {
         ingresosTotales += orden.precio_total || 0;
       }
 
       // Conteo general de estados
-      if (conteoEstados[orden.estado] !== undefined) {
-        conteoEstados[orden.estado]++;
+      if (conteoEstados[estado] !== undefined) {
+        conteoEstados[estado]++;
       }
 
       // Calcular cuántas órdenes están ocupando espacio físico en el taller actualmente
-      if (orden.estado !== 'Entregado') {
+      if (estado !== 'Entregado') {
         ordenesActivas++;
       }
     });

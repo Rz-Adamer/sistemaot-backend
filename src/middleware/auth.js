@@ -29,6 +29,7 @@ const verificarToken = async (req, res, next) => {
     // para que cualquier controlador posterior sepa quién está haciendo la operación.
     req.usuarioId = user.id;
     req.usuarioEmail = user.email;
+    req.supabase = supabase.createForToken(token);
 
     next(); // Validado con éxito, pasa al siguiente componente (o controlador)
   } catch (error) {
@@ -40,7 +41,7 @@ const verificarToken = async (req, res, next) => {
 const requerirRol = (rolesPermitidos) => async (req, res, next) => {
   try {
     // Buscamos el rol real en nuestra tabla espejo 'usuarios' usando el req.usuarioId del paso anterior
-    const { data: userDb, error } = await supabase
+    const { data: userDb, error } = await (req.supabase || supabase)
       .from('usuarios')
       .select('rol')
       .eq('id', req.usuarioId)
