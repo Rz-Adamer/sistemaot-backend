@@ -2,7 +2,13 @@ alter table public.equipos_orden
 add column if not exists tipo_solucion text;
 
 alter table public.equipos_orden
+add column if not exists costo_solucion numeric not null default 0;
+
+alter table public.equipos_orden
 drop constraint if exists equipos_orden_tipo_solucion_check;
+
+alter table public.equipos_orden
+drop constraint if exists equipos_orden_costo_solucion_check;
 
 alter table public.equipos_orden
 add constraint equipos_orden_tipo_solucion_check
@@ -16,6 +22,10 @@ check (
     'Soporte técnico'::text
   ])
 );
+
+alter table public.equipos_orden
+add constraint equipos_orden_costo_solucion_check
+check (costo_solucion >= 0);
 
 update public.equipos_orden
 set

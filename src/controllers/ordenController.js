@@ -33,15 +33,18 @@ const limpiarDiagnostico = limpiarObservacion;
 const combinarDiagnosticoLegacy = (diagnostico = '', tipoSolucion = '') =>
   `${limpiarDiagnostico(diagnostico)}${tipoSolucion ? `\n[TIPO_SOLUCION:${tipoSolucion}]` : ''}`.trim() || null;
 const isMissingColumnError = (error) =>
-  error?.code === 'PGRST204' || /tipo_solucion|schema cache|column/i.test(error?.message || '');
+  error?.code === 'PGRST204' || /tipo_solucion|costo_solucion|schema cache|column/i.test(error?.message || '');
 const diagnosticoPersistido = (value = '', esperado = '') =>
   limpiarDiagnostico(value) === normalizarTexto(esperado);
+const calcularTotalServicios = (equipos = []) =>
+  equipos.reduce((total, equipo) => total + Number(equipo.costo_solucion || 0), 0);
 
 const enriquecerOrden = (orden) => {
   const equipos = (orden.equipos_orden || []).map(equipo => ({
     ...equipo,
     diagnostico_especifico: limpiarDiagnostico(equipo.diagnostico_especifico),
-    tipo_solucion: normalizarTexto(equipo.tipo_solucion) || extraerSolucion(equipo.diagnostico_especifico)
+    tipo_solucion: normalizarTexto(equipo.tipo_solucion) || extraerSolucion(equipo.diagnostico_especifico),
+    costo_solucion: Number(equipo.costo_solucion || 0)
   }));
   const repuestos = equipos.flatMap(equipo =>
     (equipo.repuestos_equipo || []).map(repuesto => ({
@@ -53,6 +56,7 @@ const enriquecerOrden = (orden) => {
   );
   const totalRepuestos = repuestos.reduce((total, repuesto) => total + repuesto.subtotal, 0);
   const precioTotal = Number(orden.precio_total || 0);
+  const totalServicios = calcularTotalServicios(equipos);
 
   return {
     ...orden,
@@ -61,7 +65,8 @@ const enriquecerOrden = (orden) => {
     observacion_general: limpiarObservacion(orden.observacion_general),
     repuestos,
     total_repuestos: totalRepuestos,
-    mano_obra: Math.max(precioTotal - totalRepuestos, 0),
+    total_servicios: totalServicios,
+    mano_obra: totalServicios || Math.max(precioTotal - totalRepuestos, 0),
     precio_total: precioTotal
   };
 };
@@ -79,14 +84,24 @@ const consultarOrdenDetalle = async (id, dueñoId, db = supabase) => {
 };
 
 const crearOrden = async (req, res) => {
-  const { cliente_id, observacion_general, equipos } = req.body;
+  const { cliente_id, numero_guia, observacion_general, equipos } = req.body;
   const dueñoId = req.usuarioId;
   const db = req.supabase || supabase;
 
   try {
+    const nuevaOrden = {
+      dueño_id: dueñoId,
+      cliente_id,
+      observacion_general,
+      estado: estadoParaDb('En revision'),
+      precio_total: 0
+    };
+    const numeroGuia = normalizarTexto(numero_guia);
+    if (numeroGuia) nuevaOrden.numero_guia = numeroGuia;
+
     const { data: ordenData, error: ordenError } = await db
       .from('ordenes_trabajo')
-      .insert([{ dueño_id: dueñoId, cliente_id, observacion_general, estado: estadoParaDb('En revision'), precio_total: 0 }])
+      .insert([nuevaOrden])
       .select()
       .single();
 
@@ -127,11 +142,14 @@ const obtenerOrdenes = async (req, res) => {
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
   const estadoFiltro = req.query.estado;
   const busqueda = req.query.search?.trim().toLowerCase();
+  const yearFiltro = parseInt(req.query.year, 10);
+  const monthFiltro = parseInt(req.query.month, 10);
+  const monthValido = !Number.isNaN(monthFiltro) && monthFiltro >= 1 && monthFiltro <= 12;
 
   try {
     let query = db
       .from('ordenes_trabajo')
-      .select('*, clientes(nombre, identificacion), equipos_orden(*)', { count: 'exact' })
+      .select('*, clientes(nombre, identificacion), equipos_orden(*, tecnicos(nombre))', { count: 'exact' })
       .eq('dueño_id', dueñoId)
       .is('deleted_at', null);
 
@@ -140,11 +158,22 @@ const obtenerOrdenes = async (req, res) => {
       query = query.in('estado', [...new Set([estado, estadoParaDb(estado)])]);
     }
 
+    if (!Number.isNaN(yearFiltro)) {
+      const month = monthValido ? monthFiltro : null;
+      const start = month ? new Date(Date.UTC(yearFiltro, month - 1, 1)) : new Date(Date.UTC(yearFiltro, 0, 1));
+      const end = month ? new Date(Date.UTC(yearFiltro, month, 1)) : new Date(Date.UTC(yearFiltro + 1, 0, 1));
+      query = query.gte('fecha_ingreso', start.toISOString()).lt('fecha_ingreso', end.toISOString());
+    }
+
     const { data, error } = await query.order('fecha_ingreso', { ascending: false });
     if (error) return res.status(400).json({ status: 'error', message: error.message });
 
+    const filtradasPorFecha = Number.isNaN(yearFiltro) && monthValido
+      ? data.filter(orden => new Date(orden.fecha_ingreso).getUTCMonth() + 1 === monthFiltro)
+      : data;
+
     const filtradas = busqueda
-      ? data.filter(orden => {
+      ? filtradasPorFecha.filter(orden => {
           const cliente = `${orden.clientes?.nombre || ''} ${orden.clientes?.identificacion || ''}`.toLowerCase();
           return cliente.includes(busqueda) || (orden.equipos_orden || []).some(equipo =>
             [equipo.tipo_equipo, equipo.marca, equipo.modelo, equipo.serie].some(value =>
@@ -152,10 +181,10 @@ const obtenerOrdenes = async (req, res) => {
             )
           );
         })
-      : data;
+      : filtradasPorFecha;
 
     const from = (page - 1) * limit;
-    const paginadas = filtradas.slice(from, from + limit).map(orden => ({ ...orden, estado: normalizarEstado(orden.estado) }));
+    const paginadas = filtradas.slice(from, from + limit).map(orden => enriquecerOrden(orden));
 
     return res.status(200).json({
       status: 'success',
@@ -276,6 +305,13 @@ const actualizarEquipoOrden = async (req, res) => {
       : normalizarTexto(equipoActualizado.tipo_solucion);
     if (req.body.diagnostico_especifico !== undefined) campos.diagnostico_especifico = diagnostico || null;
     if (req.body.tipo_solucion !== undefined) campos.tipo_solucion = tipoSolucion || null;
+    if (req.body.costo_solucion !== undefined) {
+      const costoSolucion = Number(req.body.costo_solucion);
+      if (Number.isNaN(costoSolucion) || costoSolucion < 0) {
+        return res.status(400).json({ status: 'error', message: 'El costo de solución no puede ser negativo.' });
+      }
+      campos.costo_solucion = costoSolucion;
+    }
     if (!Object.keys(campos).length) return res.status(400).json({ status: 'error', message: 'No hay cambios para guardar.' });
 
     const guardarEquipo = (payload, filtrarPorOrden = true) => {
@@ -286,12 +322,13 @@ const actualizarEquipoOrden = async (req, res) => {
 
     let camposGuardado = { ...campos };
     let { error } = await guardarEquipo(camposGuardado);
-    if (error && campos.tipo_solucion !== undefined && isMissingColumnError(error)) {
+    if (error && isMissingColumnError(error) && (campos.tipo_solucion !== undefined || campos.costo_solucion !== undefined)) {
       camposGuardado = {
         ...campos,
         diagnostico_especifico: combinarDiagnosticoLegacy(diagnostico, tipoSolucion)
       };
       delete camposGuardado.tipo_solucion;
+      delete camposGuardado.costo_solucion;
       const fallback = await guardarEquipo(camposGuardado);
       error = fallback.error;
     }
