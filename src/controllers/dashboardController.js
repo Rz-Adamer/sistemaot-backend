@@ -13,118 +13,115 @@ const normalizarEstado = (estado = '') => {
   return ESTADO_ALIASES[value] || estado;
 };
 
+const nombresMeses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+
 const obtenerEstadisticas = async (req, res) => {
-  const dueñoId = req.usuarioId;
-  
-  // Capturamos año y mes desde la URL (?anio=2026&mes=6)
+  const duenoId = req.usuarioId;
+  const db = req.supabase || supabase;
   const anioFiltro = req.query.anio ? parseInt(req.query.anio, 10) : new Date().getFullYear();
   const mesFiltro = req.query.mes ? parseInt(req.query.mes, 10) : null;
+  const mesValido = mesFiltro && mesFiltro >= 1 && mesFiltro <= 12;
 
   try {
-    // 1. Traer las órdenes del dueño en el año seleccionado
-    let query = supabase
+    let query = db
       .from('ordenes_trabajo')
       .select('estado, precio_total, fecha_ingreso, fecha_entrega')
-      .eq('dueño_id', dueñoId)
+      .eq('dueño_id', duenoId)
       .is('deleted_at', null);
 
-    const fechaInicioAnio = `${anioFiltro}-01-01T00:00:00.000Z`;
-    const fechaFinAnio = `${anioFiltro}-12-31T23:59:59.999Z`;
-    query = query.gte('fecha_ingreso', fechaInicioAnio).lte('fecha_ingreso', fechaFinAnio);
+    const inicioAnio = new Date(Date.UTC(anioFiltro, 0, 1));
+    const finAnio = new Date(Date.UTC(anioFiltro + 1, 0, 1));
+    query = query.gte('fecha_ingreso', inicioAnio.toISOString()).lt('fecha_ingreso', finAnio.toISOString());
 
     const { data: ordenes, error } = await query;
-
     if (error) return res.status(400).json({ status: 'error', message: error.message });
 
-    // 2. Estructuras para las métricas mensuales (12 meses)
-    // Inicializamos contadores en 0 para cada mes
     const creadasPorMes = Array(12).fill(0);
     const entregadasPorMes = Array(12).fill(0);
+    const diasDelMes = mesValido ? new Date(Date.UTC(anioFiltro, mesFiltro, 0)).getUTCDate() : 0;
+    const creadasPorDia = mesValido ? Array(diasDelMes).fill(0) : [];
+    const entregadasPorDia = mesValido ? Array(diasDelMes).fill(0) : [];
 
     let ingresosTotales = 0;
-    let ordenesActivas = 0; // Órdenes pendientes que están físicamente en el taller
-    
-    let conteoEstados = {
+    let ordenesActivas = 0;
+    const conteoEstados = {
       'En revision': 0,
       'En reparacion': 0,
       'Listo para entregar': 0,
-      'Entregado': 0
+      Entregado: 0
     };
 
-    // 3. Procesar datos en memoria
-    ordenes.forEach(orden => {
+    ordenes.forEach((orden) => {
       const estado = normalizarEstado(orden.estado);
       const fechaIngreso = new Date(orden.fecha_ingreso);
-      const mesIngresoIndex = fechaIngreso.getUTCMonth(); // 0 = Ene, 1 = Feb...
+      const mesIngresoIndex = fechaIngreso.getUTCMonth();
+      const perteneceAlMes = !mesValido || mesIngresoIndex + 1 === mesFiltro;
 
-      // Conteo de Órdenes Creadas por mes
-      creadasPorMes[mesIngresoIndex]++;
+      creadasPorMes[mesIngresoIndex] += 1;
+      if (mesValido && perteneceAlMes) {
+        creadasPorDia[fechaIngreso.getUTCDate() - 1] += 1;
+      }
 
-      // Conteo de Órdenes Entregadas por mes (basado en la fecha en que se entregó)
       if (estado === 'Entregado' && orden.fecha_entrega) {
         const fechaEntrega = new Date(orden.fecha_entrega);
-        // Nos aseguramos que la entrega pertenezca al mismo año que estamos evaluando
-        if (fechaEntrega.getFullYear() === anioFiltro) {
+        if (fechaEntrega.getUTCFullYear() === anioFiltro) {
           const mesEntregaIndex = fechaEntrega.getUTCMonth();
-          entregadasPorMes[mesEntregaIndex]++;
+          entregadasPorMes[mesEntregaIndex] += 1;
+          if (mesValido && mesEntregaIndex + 1 === mesFiltro) {
+            entregadasPorDia[fechaEntrega.getUTCDate() - 1] += 1;
+          }
         }
       }
 
-      // Si hay un filtro de mes específico aplicado en la URL, aislamos los KPIs financieros
-      if (mesFiltro && (mesIngresoIndex + 1) !== mesFiltro) {
-        return;
-      }
+      if (!perteneceAlMes) return;
 
-      // Calcular Ingresos Totales (Órdenes resueltas o entregadas)
       if (estado === 'Listo para entregar' || estado === 'Entregado') {
-        ingresosTotales += orden.precio_total || 0;
+        ingresosTotales += Number(orden.precio_total || 0);
       }
-
-      // Conteo general de estados
       if (conteoEstados[estado] !== undefined) {
-        conteoEstados[estado]++;
+        conteoEstados[estado] += 1;
       }
-
-      // Calcular cuántas órdenes están ocupando espacio físico en el taller actualmente
       if (estado !== 'Entregado') {
-        ordenesActivas++;
+        ordenesActivas += 1;
       }
     });
 
     const totalOrdenes = Object.values(conteoEstados).reduce((a, b) => a + b, 0);
-    const ticketPromedio = totalOrdenes > 0 ? (ingresosTotales / totalOrdenes) : 0;
-
-    // 4. Estructurar el gráfico de líneas temporales (Creadas vs Entregadas)
-    const nombresMeses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-    
-    const graficoRendimientoMensual = nombresMeses.map((nombre, index) => ({
-      mes: nombre,
-      numMes: index + 1,
-      creadas: creadasPorMes[index],
-      entregadas: entregadasPorMes[index]
-    }));
+    const ticketPromedio = totalOrdenes > 0 ? ingresosTotales / totalOrdenes : 0;
+    const graficoRendimiento = mesValido
+      ? creadasPorDia.map((cantidad, index) => ({
+          mes: String(index + 1).padStart(2, '0'),
+          creadas: cantidad,
+          entregadas: entregadasPorDia[index]
+        }))
+      : nombresMeses.map((nombre, index) => ({
+          mes: nombre,
+          numMes: index + 1,
+          creadas: creadasPorMes[index],
+          entregadas: entregadasPorMes[index]
+        }));
 
     return res.status(200).json({
       status: 'success',
       filtrosAplicados: {
         anio: anioFiltro,
-        mes: mesFiltro || 'Todos los meses'
+        mes: mesValido ? mesFiltro : null,
+        agrupacion: mesValido ? 'diaria' : 'mensual'
       },
       data: {
         kpis: {
           ingresosTotales: parseFloat(ingresosTotales.toFixed(2)),
           totalOrdenes,
-          ordenesActivas, // <-- NUEVO: Ideal para un indicador visual tipo tarjeta de alerta en React
+          ordenesActivas,
           ticketPromedio: parseFloat(ticketPromedio.toFixed(2))
         },
-        graficoEstados: Object.keys(conteoEstados).map(key => ({
+        graficoEstados: Object.keys(conteoEstados).map((key) => ({
           estado: key,
           cantidad: conteoEstados[key]
         })),
-        graficoRendimiento: graficoRendimientoMensual // <-- CREADAS VS ENTREGADAS
+        graficoRendimiento
       }
     });
-
   } catch (error) {
     return res.status(500).json({ status: 'error', message: error.message });
   }
