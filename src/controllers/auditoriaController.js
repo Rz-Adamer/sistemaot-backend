@@ -28,7 +28,7 @@ const obtenerLogsAuditoria = async (req, res) => {
     }
 
     // 3. Traemos de golpe los datos de los usuarios involucrados en estos logs
-    const usuarioIds = [...new Set(logs.map(log => log.usuario_id))];
+    const usuarioIds = [...new Set(logs.map(log => log.usuario_id).filter(Boolean))];
     const { data: usuariosData } = await supabase
       .from('usuarios') 
       .select('id, email, rol') 

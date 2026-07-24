@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { crearOrden, obtenerOrdenes, actualizarOrden } = require('../controllers/ordenController');
+const { crearOrden, obtenerOrdenes, obtenerOrdenPorId, actualizarOrden, actualizarEquipoOrden } = require('../controllers/ordenController');
 const validate = require('../middleware/validate');
 const { nuevaOrdenSchema } = require('../schemas/ordenSchema');
 const { actualizarOrdenSchema } = require('../schemas/actualizarOrdenSchema'); // IMPORTAMOS EL NUEVO ESQUEMA
@@ -11,6 +11,8 @@ router.use(requerirRol(['dueño']));
 
 router.post('/', validate(nuevaOrdenSchema), crearOrden);
 router.get('/', obtenerOrdenes);
-router.put('/:id', validate(actualizarOrdenSchema), actualizarOrden); // <-- NUEVA RUTA PUT
+router.get('/:id', obtenerOrdenPorId);
+router.put('/:id', validate(actualizarOrdenSchema), actualizarOrden);
+router.put('/:id/equipos/:equipoId', actualizarEquipoOrden);
 
 module.exports = router;

@@ -1,82 +1,56 @@
 const supabase = require('../config/supabase');
 
-// 1. AGREGAR REPUESTO A UN EQUIPO (TOMANDO EN CUENTA TIPO_REPUESTO Y CANTIDAD)
+const normalizarEstado = (estado = '') =>
+  String(estado).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+const subtotalRepuesto = (repuesto) =>
+  Number(repuesto.precio_unitario || 0) * Number(repuesto.cantidad || 0);
+
 const agregarRepuesto = async (req, res) => {
-  // Capturamos tipo_repuesto del cuerpo de la petición
-  const { equipo_orden_id, nombre_repuesto, tipo_repuesto, costo, cantidad } = req.body; 
-  const dueñoId = req.usuarioId;
+  const { equipo_orden_id, nombre_repuesto, tipo_repuesto, costo, cantidad } = req.body;
+  const duenoId = req.usuarioId;
+  const db = req.supabase || supabase;
 
   try {
-    // A) Verificar que el equipo pertenezca a una orden del dueño logueado
-    const { data: equipoData, error: equipoError } = await supabase
+    const { data: equipo, error: equipoError } = await db
       .from('equipos_orden')
-      .select('orden_id, ordenes_trabajo(dueño_id, precio_total)')
+      .select('*, ordenes_trabajo(dueno_id:dueño_id, precio_total, estado, equipos_orden(*, repuestos_equipo(precio_unitario, cantidad))), repuestos_equipo(precio_unitario, cantidad)')
       .eq('id', equipo_orden_id)
       .single();
 
-    if (equipoError || !equipoData || equipoData.ordenes_trabajo.dueño_id !== dueñoId) {
-      return res.status(403).json({
-        status: 'error',
-        message: 'No está autorizado para agregar repuestos a este equipo.'
-      });
+    if (equipoError || !equipo || equipo.ordenes_trabajo.dueno_id !== duenoId) {
+      return res.status(403).json({ status: 'error', message: 'No esta autorizado para agregar repuestos a este equipo.' });
+    }
+    if (normalizarEstado(equipo.ordenes_trabajo.estado) !== 'en reparacion') {
+      return res.status(400).json({ status: 'error', message: 'Los repuestos solo pueden agregarse cuando la orden esta en reparacion.' });
     }
 
-    const ordenId = equipoData.orden_id;
-    const precioActualOrden = equipoData.ordenes_trabajo.precio_total || 0;
+    const equiposOrden = equipo.ordenes_trabajo.equipos_orden || [];
+    const repuestosPrevios = equiposOrden.flatMap(item => item.repuestos_equipo || []);
+    const totalPrevioRepuestos = repuestosPrevios.reduce((total, item) => total + subtotalRepuesto(item), 0);
+    const totalServicios = equiposOrden.reduce((total, item) => total + Number(item.costo_solucion || 0), 0);
+    const manoObra = totalServicios || Math.max(Number(equipo.ordenes_trabajo.precio_total || 0) - totalPrevioRepuestos, 0);
 
-    // B) Insertar incluyendo la columna tipo_repuesto y la relación equipo_id
-    const { data: repuestoData, error: repuestoError } = await supabase
+    const { data, error } = await db
       .from('repuestos_equipo')
-      .insert([{ 
-        equipo_id: equipo_orden_id,
-        nombre_repuesto, 
-        tipo_repuesto: tipo_repuesto || null, 
-        precio_unitario: costo,
-        cantidad: cantidad 
-      }])
+      .insert([{ equipo_id: equipo_orden_id, nombre_repuesto, tipo_repuesto: tipo_repuesto || null, precio_unitario: costo, cantidad }])
       .select()
       .single();
 
-    if (repuestoError) return res.status(400).json({ status: 'error', message: repuestoError.message });
+    if (error) return res.status(400).json({ status: 'error', message: error.message });
 
-    // C) CALCULAR EL IMPACTO FINANCIERO
-    const subtotalRepuesto = costo * cantidad;
-    const nuevoPrecioTotal = precioActualOrden + subtotalRepuesto;
+    const subtotal = Number(costo) * Number(cantidad);
+    const nuevoTotal = Number((manoObra + totalPrevioRepuestos + subtotal).toFixed(2));
+    await db.from('ordenes_trabajo').update({ precio_total: nuevoTotal }).eq('id', equipo.orden_id).eq('dueño_id', duenoId);
 
-    // Actualizamos la cabecera de la orden
-    await supabase
-      .from('ordenes_trabajo')
-      .update({ precio_total: nuevoPrecioTotal })
-      .eq('id', ordenId);
+    await db.from('auditoria_logs').insert([{
+      usuario_id: duenoId,
+      accion: 'CREAR',
+      modulo: 'REPUESTOS',
+      descripcion: `Se agrego el repuesto "${nombre_repuesto}" x${cantidad} a la orden #${equipo.orden_id}.`
+    }]);
 
-    // D) Registrar Log de Auditoría (CON DETECTOR DE ERRORES EXPLÍCITO)
-    const { error: errorLog } = await supabase
-      .from('auditoria_logs')
-      .insert([{
-        usuario_id: dueñoId,
-        accion: 'CREAR',
-        modulo: 'REPUESTOS',
-        descripcion: `Se agregó el repuesto (${tipo_repuesto || 'Sin tipo'}) "${nombre_repuesto}" x${cantidad} a la orden #${ordenId}.`
-      }]);
-
-    // Si la auditoría falla, rompemos la respuesta aquí para obligar a Postman a mostrar el error de base de datos
-    if (errorLog) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'El repuesto se guardó, pero falló el registro en la tabla de auditoría.',
-        detalles: errorLog
-      });
-    }
-
-    // Si todo pasa limpio, responde con éxito
-    return res.status(201).json({
-      status: 'success',
-      message: 'Repuesto agregado con éxito y precio de orden calculado con cantidad.',
-      data: repuestoData,
-      subtotal_añadido: subtotalRepuesto,
-      nuevo_precio_orden: nuevoPrecioTotal
-    });
-
+    return res.status(201).json({ status: 'success', message: 'Repuesto agregado correctamente.', data, subtotal_anadido: subtotal, nuevo_precio_orden: nuevoTotal });
   } catch (error) {
     return res.status(500).json({ status: 'error', message: error.message });
   }
