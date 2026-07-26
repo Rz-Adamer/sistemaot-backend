@@ -1,22 +1,21 @@
 const supabase = require('../config/supabase');
 
-// 1. CREAR TÉCNICO
 const crearTecnico = async (req, res) => {
   const { nombre, telefono } = req.body;
-  const dueñoId = req.usuarioId; // Viene del JWT
+  const duenoId = req.usuarioId;
+  const db = req.supabase || supabase;
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('tecnicos')
-      .insert([{ dueño_id: dueñoId, nombre, telefono }])
+      .insert([{ dueño_id: duenoId, nombre, telefono }])
       .select()
       .single();
 
     if (error) return res.status(400).json({ status: 'error', message: error.message });
 
-    // Guardar log de auditoría
-    await supabase.from('auditoria_logs').insert([{
-      usuario_id: dueñoId,
+    await db.from('auditoria_logs').insert([{
+      usuario_id: duenoId,
       accion: 'CREAR',
       modulo: 'TECNICOS',
       descripcion: `Se registró al técnico: ${nombre}`
@@ -28,22 +27,21 @@ const crearTecnico = async (req, res) => {
   }
 };
 
-// 2. LISTAR TÉCNICOS (Paginados, activos y más recientes primero)
 const obtenerTecnicos = async (req, res) => {
-  const dueñoId = req.usuarioId;
-  const page = parseInt(req.query.page) || 1;
-  const limit = parseInt(req.query.limit) || 10;
-  
+  const duenoId = req.usuarioId;
+  const db = req.supabase || supabase;
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
   const from = (page - 1) * limit;
   const to = from + limit - 1;
 
   try {
-    const { data, error, count } = await supabase
+    const { data, error, count } = await db
       .from('tecnicos')
       .select('*', { count: 'exact' })
-      .eq('dueño_id', dueñoId)
-      .is('deleted_at', null) // Filtro de Soft Delete
-      .order('creado_en', { ascending: false }) // Más recientes primero
+      .eq('dueño_id', duenoId)
+      .is('deleted_at', null)
+      .order('creado_en', { ascending: false })
       .range(from, to);
 
     if (error) return res.status(400).json({ status: 'error', message: error.message });
@@ -54,7 +52,7 @@ const obtenerTecnicos = async (req, res) => {
       pagination: {
         totalItems: count,
         currentPage: page,
-        totalPages: Math.ceil(count / limit),
+        totalPages: Math.ceil((count || 0) / limit),
         limit
       }
     });
@@ -63,25 +61,24 @@ const obtenerTecnicos = async (req, res) => {
   }
 };
 
-// 3. SOFT DELETE TÉCNICO
 const eliminarTecnico = async (req, res) => {
   const { id } = req.params;
-  const dueñoId = req.usuarioId;
+  const duenoId = req.usuarioId;
+  const db = req.supabase || supabase;
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('tecnicos')
       .update({ deleted_at: new Date().toISOString() })
       .eq('id', id)
-      .eq('dueño_id', dueñoId)
+      .eq('dueño_id', duenoId)
       .select()
       .single();
 
     if (error) return res.status(400).json({ status: 'error', message: 'Técnico no encontrado o no autorizado.' });
 
-    // Guardar log de auditoría
-    await supabase.from('auditoria_logs').insert([{
-      usuario_id: dueñoId,
+    await db.from('auditoria_logs').insert([{
+      usuario_id: duenoId,
       accion: 'SOFT_DELETE',
       modulo: 'TECNICOS',
       descripcion: `Se eliminó lógicamente al técnico: ${data.nombre}`
