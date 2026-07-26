@@ -38,6 +38,36 @@ const diagnosticoPersistido = (value = '', esperado = '') =>
   limpiarDiagnostico(value) === normalizarTexto(esperado);
 const calcularTotalServicios = (equipos = []) =>
   equipos.reduce((total, equipo) => total + Number(equipo.costo_solucion || 0), 0);
+const esErrorPermisoTecnicos = (error) =>
+  /permission denied.*tecnicos|tecnicos/i.test(error?.message || '');
+
+const anexarTecnicos = async (ordenes = [], db = supabase) => {
+  const lista = Array.isArray(ordenes) ? ordenes : [ordenes];
+  const tecnicoIds = [...new Set(lista
+    .flatMap(orden => orden.equipos_orden || [])
+    .map(equipo => equipo.tecnico_id)
+    .filter(Boolean))];
+
+  if (tecnicoIds.length === 0) return ordenes;
+
+  const { data: tecnicos, error } = await db
+    .from('tecnicos')
+    .select('id, nombre')
+    .in('id', tecnicoIds);
+
+  if (error) return ordenes;
+
+  const nombres = Object.fromEntries((tecnicos || []).map(tecnico => [tecnico.id, tecnico.nombre]));
+  const conTecnicos = lista.map(orden => ({
+    ...orden,
+    equipos_orden: (orden.equipos_orden || []).map(equipo => ({
+      ...equipo,
+      tecnicos: equipo.tecnico_id ? { nombre: nombres[equipo.tecnico_id] || null } : null
+    }))
+  }));
+
+  return Array.isArray(ordenes) ? conTecnicos : conTecnicos[0];
+};
 
 const enriquecerOrden = (orden) => {
   const equipos = (orden.equipos_orden || []).map(equipo => ({
@@ -72,13 +102,26 @@ const enriquecerOrden = (orden) => {
 };
 
 const consultarOrdenDetalle = async (id, dueñoId, db = supabase) => {
-  const { data, error } = await db
+  let { data, error } = await db
     .from('ordenes_trabajo')
     .select('*, clientes(nombre, identificacion, telefono, correo, direccion), equipos_orden(*, tecnicos(nombre), repuestos_equipo(*))')
     .eq('id', id)
     .eq('dueño_id', dueñoId)
     .is('deleted_at', null)
     .maybeSingle();
+
+  if (error && esErrorPermisoTecnicos(error)) {
+    const fallback = await db
+      .from('ordenes_trabajo')
+      .select('*, clientes(nombre, identificacion, telefono, correo, direccion), equipos_orden(*, repuestos_equipo(*))')
+      .eq('id', id)
+      .eq('dueño_id', dueñoId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    data = fallback.data ? await anexarTecnicos(fallback.data, db) : null;
+    error = fallback.error;
+  }
 
   return { data: data ? enriquecerOrden(data) : null, error };
 };
@@ -165,7 +208,30 @@ const obtenerOrdenes = async (req, res) => {
       query = query.gte('fecha_ingreso', start.toISOString()).lt('fecha_ingreso', end.toISOString());
     }
 
-    const { data, error } = await query.order('fecha_ingreso', { ascending: false });
+    let { data, error } = await query.order('fecha_ingreso', { ascending: false });
+    if (error && esErrorPermisoTecnicos(error)) {
+      let fallbackQuery = db
+        .from('ordenes_trabajo')
+        .select('*, clientes(nombre, identificacion), equipos_orden(*)', { count: 'exact' })
+        .eq('dueño_id', dueñoId)
+        .is('deleted_at', null);
+
+      if (estadoFiltro) {
+        const estado = normalizarEstado(estadoFiltro);
+        fallbackQuery = fallbackQuery.in('estado', [...new Set([estado, estadoParaDb(estado)])]);
+      }
+
+      if (!Number.isNaN(yearFiltro)) {
+        const month = monthValido ? monthFiltro : null;
+        const start = month ? new Date(Date.UTC(yearFiltro, month - 1, 1)) : new Date(Date.UTC(yearFiltro, 0, 1));
+        const end = month ? new Date(Date.UTC(yearFiltro, month, 1)) : new Date(Date.UTC(yearFiltro + 1, 0, 1));
+        fallbackQuery = fallbackQuery.gte('fecha_ingreso', start.toISOString()).lt('fecha_ingreso', end.toISOString());
+      }
+
+      const fallback = await fallbackQuery.order('fecha_ingreso', { ascending: false });
+      data = fallback.data ? await anexarTecnicos(fallback.data, db) : null;
+      error = fallback.error;
+    }
     if (error) return res.status(400).json({ status: 'error', message: error.message });
 
     const filtradasPorFecha = Number.isNaN(yearFiltro) && monthValido
